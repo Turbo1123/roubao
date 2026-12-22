@@ -67,8 +67,11 @@ enum ModelGateway {
                 from: JSONSerialization.data(withJSONObject: item["function"]!))
             return .init(function: function)
         }
+        // Qwen thinking mode rejects tool_choice="required". Keep the tools
+        // available and let callers validate the returned call.
+        let isQwen = config.model.split(separator: "/").last?.lowercased().hasPrefix("qwen") == true
         let parameters = ChatCompletionParameters(messages: typedMessages, model: .custom(config.model),
-            toolChoice: requireTool ? .required : nil, tools: typedTools, parallelToolCalls: false, maxTokens: 2048)
+            toolChoice: requireTool && !isQwen ? .required : nil, tools: typedTools, parallelToolCalls: false, maxTokens: 2048)
         let response: ChatCompletionObject
         do { response = try await service.startChat(parameters: parameters) }
         catch APIError.responseUnsuccessful(let description, let status) {
