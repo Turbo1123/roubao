@@ -40,4 +40,61 @@ final class ModelGatewayTests: XCTestCase {
             XCTAssertEqual((json["messages"] as? [[String:Any]])?.last?["tool_call_id"] as? String, "previous")
         }
     }
+
+    private func lastRequestJSON() throws -> [String: Any] {
+        let body = try PhoneConversationTests().requestBody()
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+    }
+
+    private func assertQwenRequest(offers name: String) throws {
+        let body = try lastRequestJSON()
+        XCTAssertNil(body["tool_choice"])
+        XCTAssertEqual(body["parallel_tool_calls"] as? Bool, false)
+        let tools = try XCTUnwrap(body["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.count, 1)
+        XCTAssertEqual((tools.first?["function"] as? [String: Any])?["name"] as? String, name)
+    }
+
+    func testQwenCompletionReviewOffersToolWithoutForcingChoice() async throws {
+        let harness = PhoneHarnessTests()
+        var (config, session, root, _, callbacks) = harness.setup()
+        defer { try? FileManager.default.removeItem(at: root) }
+        config.model = "qwen3.8-flash"
+        config.reviewsCompletion = true
+        MockTransport.scripted = [
+            harness.response("done", args: #"{"summary":"checked"}"#),
+            harness.response("completion_check", args: #"{"status":"complete","evidence_or_remaining_work":"result visible"}"#)
+        ]
+        let result = try await PhoneHarness.run(prompt: "Read the result", config: config, callbacks: callbacks,
+                                                checkpointDirectory: root, session: session)
+        XCTAssertEqual(result, "done: checked")
+        XCTAssertEqual(MockTransport.requests.count, 2)
+        try assertQwenRequest(offers: "completion_check")
+    }
+
+    func testNamespacedQwenVisualGroundingStillRejectsPlainText() async throws {
+        var (config, session, _, _, _) = PhoneHarnessTests().setup()
+        config.model = "Qwen/Qwen3-VL-Plus"
+        MockTransport.scripted = [
+            Data(#"{"choices":[{"index":0,"message":{"role":"assistant","content":"found"},"finish_reason":"stop"}]}"#.utf8)
+        ]
+        do {
+            _ = try await ModelGateway.locateVisualTarget(target: "folder", frame: PhoneStallTests().frame(),
+                                                           config: config, session: session)
+            XCTFail("Plain text must not issue a visual target")
+        } catch JevError.uncertain {}
+        XCTAssertEqual(MockTransport.requests.count, 1)
+        try assertQwenRequest(offers: "visual_target")
+    }
+
+    func testOtherModelsKeepRequestedToolChoice() async throws {
+        var (config, session, _, _, _) = PhoneHarnessTests().setup()
+        config.model = "qwen-proxy/other-model"
+        for required in [true, false] {
+            _ = try await ModelGateway.complete(messages: [["role": "user", "content": "test"]],
+                                                config: config, session: session, requireTool: required)
+            let body = try lastRequestJSON()
+            XCTAssertEqual(body["tool_choice"] as? String, required ? "required" : nil)
+        }
+    }
 }
