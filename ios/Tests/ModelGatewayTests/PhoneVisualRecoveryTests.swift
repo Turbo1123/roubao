@@ -1,7 +1,132 @@
 import XCTest
+import AgentRunKit
 @testable import RoubaoModel
 
 final class PhoneVisualRecoveryTests: XCTestCase {
+    private let folder = PhoneVisualTarget(target: "folder", left: 0.3, top: 0.7, right: 0.4,
+                                           bottom: 0.8, confidence: 0.99, evidenceID: nil)
+
+    func testFifteenIdenticalLookupsDoNotCauseFifteenImageRequestsOrAnAutomaticTap() async throws {
+        let harness = PhoneHarnessTests()
+        var (config, session, root, calls, callbacks) = harness.setup()
+        defer { try? FileManager.default.removeItem(at: root) }
+        config.maxSteps = 18
+        let target = folder
+        callbacks.execute = { [calls] name, _, _ in
+            XCTAssertEqual(name, "locate_visual_target")
+            await calls.execute()
+            return String(decoding: try JSONEncoder().encode(target), as: UTF8.self)
+        }
+        MockTransport.scripted = (0..<15).map { _ in
+            harness.response("locate_visual_target", args: #"{"target":"folder"}"#)
+        } + [harness.response("done", args: #"{"summary":"observations only"}"#)]
+        _ = try await PhoneHarness.run(prompt: "inspect", config: config, callbacks: callbacks,
+                                       checkpointDirectory: root, session: session)
+        let body = try PhoneConversationTests().requestBody()
+        XCTAssertTrue(body.contains("VISUAL_STALL: 15"))
+        XCTAssertTrue(body.contains("VISUAL_TARGET_READY"))
+        XCTAssertTrue(body.contains(target.id))
+        let counts = await calls.counts()
+        XCTAssertEqual(counts.1, 1)
+        XCTAssertEqual(MockTransport.requests.count, 16) // All planner turns still ran.
+    }
+
+    func testRepeatedObservationStillRequiresOneExplicitTap() async throws {
+        let state = PhoneHarnessState()
+        let screen = PhoneStallTests().frame()
+        _ = await state.observed(screen)
+        let (_, _, _, calls, setup) = PhoneHarnessTests().setup()
+        var callbacks = setup
+        let target = folder
+        callbacks.execute = { name, _, _ in
+            if name == "locate_visual_target" {
+                return String(decoding: try JSONEncoder().encode(target), as: UTF8.self)
+            }
+            XCTAssertEqual(name, "tap")
+            await calls.execute()
+            return "ok"
+        }
+        let tools = PhoneHarness.tools(state: state, callbacks: callbacks)
+        let locate = try XCTUnwrap(tools.first { $0.name == "locate_visual_target" })
+        let tap = try XCTUnwrap(tools.first { $0.name == "tap_visual_target" })
+        for query in ["folder", " folder "] {
+            _ = await state.observed(screen)
+            _ = try await locate.execute(arguments: Data(#"{"target":"\#(query)"}"#.utf8), context: EmptyContext())
+        }
+        let before = await calls.counts()
+        XCTAssertEqual(before.1, 0)
+        let args = Data(#"{"id":"\#(target.id)"}"#.utf8)
+        let first = try await tap.execute(arguments: args, context: EmptyContext())
+        let replay = try await tap.execute(arguments: args, context: EmptyContext())
+        XCTAssertFalse(first.isError)
+        XCTAssertTrue(replay.isError)
+        let after = await calls.counts()
+        XCTAssertEqual(after.1, 1)
+        let feedback = await state.context()
+        XCTAssertFalse(feedback.contains("VISUAL_TARGET_READY"))
+    }
+
+    func testMalformedReplacementRetiresIDBeforeAnyImageRequest() async throws {
+        let state = PhoneHarnessState()
+        let screen = PhoneStallTests().frame()
+        _ = await state.observed(screen)
+        let (_, _, _, calls, callbacks) = PhoneHarnessTests().setup()
+        let tools = PhoneHarness.tools(state: state, callbacks: callbacks)
+        let locate = try XCTUnwrap(tools.first { $0.name == "locate_visual_target" })
+        for raw in ["{", "{}", #"{"target":"  "}"#] {
+            try await state.storeVisualTarget(folder, frame: screen)
+            do {
+                _ = try await locate.execute(arguments: Data(raw.utf8), context: EmptyContext())
+                XCTFail("Invalid lookup accepted")
+            } catch {}
+            do {
+                _ = try await state.consumeVisualTarget(folder.id)
+                XCTFail("Invalid replacement left a usable ID")
+            } catch PhoneHarnessError.staleScreen {}
+        }
+        let counts = await calls.counts()
+        XCTAssertEqual(counts.1, 0)
+    }
+
+    func testAnswerSwipeOrRotationClearsTarget() async throws {
+        let state = PhoneHarnessState()
+        let screen = PhoneFrame(data: Data([1]), width: 400, height: 800)
+        for change in ["answer", "swipe", "rotation"] {
+            _ = await state.observed(screen)
+            try await state.storeVisualTarget(folder, frame: screen)
+            switch change {
+            case "answer": await state.storeAnswer("Open another folder instead")
+            case "swipe": await state.attempted("swipe_up", arguments: Data())
+            default: _ = await state.observed(PhoneFrame(data: screen.data, width: 800, height: 400))
+            }
+            _ = await state.observed(screen)
+            do {
+                _ = try await state.consumeVisualTarget(folder.id)
+                XCTFail("Unexpected reuse after \(change)")
+            } catch PhoneHarnessError.staleScreen {}
+        }
+    }
+
+    func testVisualRecoveryDoesNotBypassFinalActionGuard() async throws {
+        let state = PhoneHarnessState()
+        let target = folder
+        let screen = PhoneFrame(data: Data([1]), width: 400, height: 800, text: [
+            .init(id: "t1", text: "发送", x: 120, y: 590, width: 40, height: 20, confidence: 1)
+        ])
+        _ = await state.observed(screen)
+        try await state.storeVisualTarget(target, frame: screen)
+        _ = await state.observed(screen)
+        let (_, _, _, calls, callbacks) = PhoneHarnessTests().setup()
+        let tools = PhoneHarness.tools(state: state, callbacks: callbacks)
+        let tap = try XCTUnwrap(tools.first { $0.name == "tap_visual_target" })
+        let result = try await tap.execute(arguments: Data(#"{"id":"\#(target.id)"}"#.utf8), context: EmptyContext())
+        XCTAssertTrue(result.isError)
+        let counts = await calls.counts()
+        XCTAssertEqual(counts.1, 0)
+        let context = await state.context()
+        XCTAssertFalse(context.contains("VISUAL_TARGET_READY"))
+    }
+
     func testTwoNoProgressClicksRequireImageGroundingAndResetAfterScreenChange() async {
         let state = PhoneHarnessState(); let screen = PhoneStallTests().frame()
         _ = await state.observed(screen)
@@ -35,7 +160,7 @@ final class PhoneVisualRecoveryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         callbacks.capture = { PhoneStallTests().frame() }
         let target = PhoneVisualTarget(target: "文件夹图标", left: 0.3, top: 0.7, right: 0.4, bottom: 0.8, confidence: 0.99, evidenceID: nil)
-        callbacks.execute = { name, _, _ in
+        callbacks.execute = { [calls] name, _, _ in
             if name == "locate_visual_target" { return String(decoding: try JSONEncoder().encode(target), as: UTF8.self) }
             await calls.execute(); return "ok"
         }

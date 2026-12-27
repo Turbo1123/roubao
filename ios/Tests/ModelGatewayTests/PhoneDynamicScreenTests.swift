@@ -1,4 +1,5 @@
 import XCTest
+import AgentRunKit
 import CoreGraphics
 import ImageIO
 @testable import RoubaoModel
@@ -43,5 +44,65 @@ final class PhoneDynamicScreenTests: XCTestCase {
         let feedback=await state.context();XCTAssertTrue(feedback.contains("JEV HTTP 451"));XCTAssertTrue(feedback.contains("locate_visual_target"))
         _=await state.observed(frame(banner: 0));_=await state.observed(frame(banner: 255))
         let unavailable=await state.unavailableJev();XCTAssertNotNil(unavailable)
+    }
+
+    func testChangedTargetCannotReviveWhenItsOriginalPixelsReturn() async throws {
+        let state = PhoneHarnessState()
+        let screen = frame(banner: 0)
+        let changed = frame(banner: 0, target: 0)
+        XCTAssertTrue(PhoneStallMonitor.Snapshot(screen).samePage(as: PhoneStallMonitor.Snapshot(changed)))
+        let target = PhoneVisualTarget(target: "folder", left: 22.0/32, top: 45.0/64, right: 28.0/32,
+                                       bottom: 51.0/64, confidence: 0.99, evidenceID: nil)
+        _ = await state.observed(screen)
+        try await state.storeVisualTarget(target, frame: screen)
+        _ = await state.observed(changed)
+        _ = await state.observed(screen)
+        do {
+            _ = try await state.consumeVisualTarget(target.id)
+            XCTFail("A changed control needs a new observation even if it looks the same again")
+        } catch PhoneHarnessError.staleScreen {}
+    }
+
+    func testRecoveryOffersOnlyFreshUnusedTargetDespiteBannerChanges() async throws {
+        let state = PhoneHarnessState()
+        let screen = frame(banner: 0)
+        _ = await state.observed(screen)
+        await state.locatorFailed()
+        await state.locatorFailed()
+        let target = PhoneVisualTarget(target: "folder", left: 22.0/32, top: 45.0/64, right: 28.0/32,
+                                       bottom: 51.0/64, confidence: 0.99, evidenceID: nil)
+        try await state.storeVisualTarget(target, frame: screen)
+        _ = await state.observed(frame(banner: 255))
+        let pending = await state.context()
+        XCTAssertTrue(pending.contains(target.id))
+        XCTAssertTrue(pending.contains("confirmed_action"))
+        let used = try await state.consumeVisualTarget(target.id)
+        XCTAssertEqual(used.id, target.id)
+        let consumed = await state.context()
+        XCTAssertFalse(consumed.contains(target.id))
+        XCTAssertTrue(consumed.contains("locate_visual_target"))
+    }
+
+    func testFailedReplacementLookupRetiresPreviousTarget() async throws {
+        let state = PhoneHarnessState()
+        let screen = frame(banner: 0)
+        _ = await state.observed(screen)
+        await state.locatorFailed()
+        await state.locatorFailed()
+        let target = PhoneVisualTarget(target: "folder", left: 0.2, top: 0.2, right: 0.3, bottom: 0.3,
+                                       confidence: 0.99, evidenceID: nil)
+        var callbacks = PhoneHarnessTests().setup().4
+        callbacks.execute = { _, _, _ in throw JevError.uncertain }
+        let tools = PhoneHarness.tools(state: state, callbacks: callbacks)
+        let locate = try XCTUnwrap(tools.first { $0.name == "locate_visual_target" })
+        try await state.storeVisualTarget(target, frame: screen)
+        let result = try await locate.execute(arguments: Data(#"{"target":"calendar"}"#.utf8), context: EmptyContext())
+        XCTAssertTrue(result.isError)
+        let feedback = await state.context()
+        XCTAssertFalse(feedback.contains(target.id))
+        do {
+            _ = try await state.consumeVisualTarget(target.id)
+            XCTFail("A failed lookup for another control must retire the previous ID")
+        } catch PhoneHarnessError.staleScreen {}
     }
 }

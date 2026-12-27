@@ -48,6 +48,7 @@ actor PhoneHarnessState {
     private var jevUnavailable: String?
     private var visualEvent = false
     private var visualTarget: (PhoneVisualTarget, PhoneFrame)?
+    private var visualSequence = 0
     init(resuming: Bool = false, taskDirectory: URL? = nil, prompt: String = "") {
         requestPrompt = prompt
         resumeHandoff = resuming
@@ -88,7 +89,27 @@ actor PhoneHarnessState {
             + (jevUnavailable.map { "\n" + $0 } ?? "")
             + "\nOWNER AUTHORIZATIONS (reuse approved ID with EXACT same description/app/action/content; coordinates may be freshly relocated; do not ask repeatedly, and do not replay submitted/unknown operations):\n"
             + ((try? String(decoding: JSONEncoder().encode(authorizations), as: UTF8.self)) ?? "[]")
-            + (requiresMultimodal() ? "\nMULTIMODAL_RECOVERY_REQUIRED: Two locating attempts failed or produced no visible progress. Old OCR IDs/guessed coordinates and JEV plans are blocked on this screen. Use locate_visual_target to inspect the actual tappable ICON/control using the primary model's image-only grounding, then tap_visual_target with its one-use ID. Or change the route / ask the owner. Do not merely repeat tap/tap_text or infer success. If sending/publishing, confirmed_action must reference arguments.visual_target_id and still requires owner approval." : "")
+            + visualRecoveryContext()
+    }
+    private func visualRecoveryContext() -> String {
+        let required = requiresMultimodal()
+        guard required || visualTarget != nil || visualSequence >= 2 else { return "" }
+        var lines = [String]()
+        if required {
+            lines.append("MULTIMODAL_RECOVERY_REQUIRED: Two locating attempts failed or produced no visible progress. Old OCR IDs, guessed clicks and JEV plans are blocked on this screen.")
+        }
+        if visualSequence >= 2 {
+            lines.append("VISUAL_STALL: \(visualSequence) successive visual lookups on this page without a UI action. Observing again is not progress. Do not repeat the same search. Change route or ask the owner if you cannot proceed safely.")
+        }
+        if let (target, _) = visualTarget {
+            lines.append("VISUAL_TARGET_READY: The last successful visual observation still matches. Nothing was tapped. Check the last tool receipt and current screen against your goal. For matching navigation call tap_visual_target with id \(target.id) once, without locating it again. If wrong, refine the description, take another route or ask the owner.")
+        } else if visualSequence >= 2 {
+            lines.append("No usable ID remains. Change the description or route before trying locate_visual_target again.")
+        } else {
+            lines.append("Use locate_visual_target to inspect the actual tappable control, then tap_visual_target with its one-use ID. Or change the route / ask the owner.")
+        }
+        lines.append("Never infer success. For sending, publishing or account changes, obtain owner approval and use confirmed_action. Only its tap action uses arguments.visual_target_id.")
+        return "\n" + lines.joined(separator: "\n")
     }
     private func saveAuthorizations() throws {
         guard let authorizationsURL else { return }
@@ -136,7 +157,10 @@ actor PhoneHarnessState {
     }
     func currentPlan() -> (JevPlan, Set<Int>)? { plan.map { ($0, submitted) } }
     func invalidatePlan() { plan = nil; pending = nil }
-    func storeAnswer(_ answer: String) { userAnswer = answer }
+    func storeAnswer(_ answer: String) {
+        resetVisualLookup()
+        userAnswer = answer
+    }
     func takeAnswer() -> String? { defer { userAnswer = nil }; return userAnswer }
     func generatedJev(_ id: String) { pending = Int(id.split(separator: "_")[2]) }
     func executed(_ name: String) {
@@ -158,7 +182,7 @@ actor PhoneHarnessState {
     }
     func jevFailure(_ error: Error) {
         if case JevError.http(let status) = error, [401, 403, 404, 451].contains(status) {
-            jevUnavailable = "JEV HTTP \(status): unavailable for this run. Use the PRIMARY model's locate_visual_target; do not retry JEV or infer a missing target from this service error."
+            jevUnavailable = "JEV HTTP \(status): unavailable for this run. Review any ready visual ID first. If needed use the PRIMARY model's locate_visual_target. Do not retry JEV or infer a missing target from this service error."
             invalidatePlan()
         }
     }
@@ -171,22 +195,57 @@ actor PhoneHarnessState {
         if requiresMultimodal() { invalidatePlan() }
     }
     func takeVisualEvent() -> Bool { defer { visualEvent = false }; return visualEvent }
+    func resetVisualLookup() {
+        visualSequence = 0
+        visualTarget = nil
+    }
+    // observed(_:) checks freshness on every frame. Only an exact repeat can reuse an ID.
+    func beginVisualLookup(_ query: String?) throws -> PhoneVisualTarget? {
+        guard let query, query.count <= 500, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            resetVisualLookup()
+            throw PhoneHarnessError.invalidArguments
+        }
+        visualSequence += 1
+        if let (pending, _) = visualTarget,
+           pending.target.trimmingCharacters(in: .whitespacesAndNewlines) == query.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return pending
+        }
+        // A failed replacement lookup must not leave the previous ID available.
+        visualTarget = nil
+        return nil
+    }
     func storeVisualTarget(_ target: PhoneVisualTarget, frame: PhoneFrame) throws {
         guard target.valid else { throw JevError.uncertain }
         visualTarget = (target, frame)
     }
+    private func isFresh(_ target: PhoneVisualTarget, from original: PhoneFrame, on current: PhoneFrame) -> Bool {
+        guard original.width == current.width, original.height == current.height else { return false }
+        let region = CGRect(x: target.left, y: target.top, width: target.right - target.left, height: target.bottom - target.top)
+        return PhoneVisualFreshness.matches(region: region, before: original, current: current)
+    }
     func consumeVisualTarget(_ id: String) throws -> PhoneVisualTarget {
         guard let current = frame, let saved = visualTarget, saved.0.id == id,
-              PhoneVisualFreshness.matches(region: CGRect(x: saved.0.left, y: saved.0.top, width: saved.0.right - saved.0.left, height: saved.0.bottom - saved.0.top), before: saved.1, current: current) else { throw PhoneHarnessError.staleScreen }
-        visualTarget = nil
+              isFresh(saved.0, from: saved.1, on: current) else { throw PhoneHarnessError.staleScreen }
+        resetVisualLookup()
         return saved.0
     }
-    func attempted(_ name: String, arguments: Data) { stall.record(name, arguments: arguments) }
+    func attempted(_ name: String, arguments: Data) {
+        if !["locate_visual_target", "list_task_files", "read_task_file"].contains(name) {
+            resetVisualLookup()
+        }
+        stall.record(name, arguments: arguments)
+    }
     func observed(_ image: PhoneFrame) -> Int {
         let wasVisual = requiresMultimodal()
         if let frame {
             let old = PhoneStallMonitor.Snapshot(frame), new = PhoneStallMonitor.Snapshot(image)
-            if !old.samePage(as: new) { locatorFailures = 0; visualTarget = nil }
+            if !old.samePage(as: new) {
+                locatorFailures = 0
+                resetVisualLookup()
+            } else if let (target, original) = visualTarget, !isFresh(target, from: original, on: image) {
+                // Once the control changes, its ID must not revive if the pixels return.
+                resetVisualLookup()
+            }
         }
         if stall.observe(image) { stallEvent = stall.feedback; counters.fallbacks += 1 }
         if !wasVisual && requiresMultimodal() { visualEvent = true; counters.fallbacks += 1 }
@@ -222,7 +281,18 @@ struct PhoneRuntimeTool: AnyTool {
     var toolTimeout: Duration? { .seconds(45) }
     func execute(arguments: Data, context: EmptyContext) async throws -> ToolResult {
         try Task.checkCancellation()
-        guard let object = try JSONSerialization.jsonObject(with: arguments) as? [String: Any] else { throw PhoneHarnessError.invalidArguments }
+        let object: [String: Any]
+        do {
+            guard let args = try JSONSerialization.jsonObject(with: arguments) as? [String: Any] else { throw PhoneHarnessError.invalidArguments }
+            object = args
+        } catch {
+            if name == "locate_visual_target" { await state.resetVisualLookup() }
+            throw error
+        }
+        if name == "locate_visual_target", let saved = try await state.beginVisualLookup(object["target"] as? String) {
+            let receipt = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
+            return .success("Reused the previous observation. No new image request, no tap, no new ID. Verify before acting or refine the description.\n" + receipt)
+        }
         if name == "done" {
             if let feedback = await state.completionFeedback() { return .error("完整任务尚未完成，继续执行或在肉包询问用户：\n" + feedback) }
             if let reason = await state.completionReviewFeedback() { return .error(reason) }
@@ -237,7 +307,7 @@ struct PhoneRuntimeTool: AnyTool {
             return .success(answer + (await state.evidenceReceipt()))
         }
         if await state.requiresMultimodal(), ["tap", "tap_text", "tap_target", "long_press", "set_plan"].contains(name) {
-            return .error("连续两次定位未见进展，旧文字框和猜测坐标已禁用。请先 locate_visual_target 看图定位，再用 tap_visual_target；也可改路线或询问用户。未执行本次点击。")
+            return .error("此操作未执行。旧文字框和猜测坐标已禁用。请核对当前可用的视觉目标编号，仅在缺少合适目标时重新定位，也可改路线或询问用户。")
         }
         if ["set_plan", "tap_target"].contains(name), let reason = await state.unavailableJev() { return .error(reason) }
         if name == "set_plan" {
@@ -311,7 +381,12 @@ struct PhoneRuntimeTool: AnyTool {
                 let definitelyNotDispatched = (error as? PhoneHarnessError).map { if case .staleScreen = $0 { return true }; if case .invalidArguments = $0 { return true }; return false } ?? ((error as NSError).domain == "owner-control")
                 try? await state.finishAuthorization(authorizationID, status: definitelyNotDispatched ? "approved" : "unknown")
             }
-            if ["tap_target", "locate_visual_target"].contains(name) { await state.locatorFailed() }
+            if name == "locate_visual_target" {
+                await state.locatorFailed()
+                await state.returnToModel("Visual observation failed. No click was attempted and no target ID is available. Reassess the screen before proceeding.")
+                return .error("未获得可靠的视觉目标，没有点击。请核对画面，调整描述、改路线或询问用户。原因：" + error.localizedDescription)
+            }
+            if name == "tap_target" { await state.locatorFailed() }
             await state.returnToModel("Tool \(name) failed: \(error.localizedDescription). Delivery may be unknown. Reobserve first; only the main model chooses recovery. Never replay the failed action automatically.")
             return .error("工具未确认成功：\(error.localizedDescription)。请根据新截图决定后续动作，禁止盲目重放。")
         }
